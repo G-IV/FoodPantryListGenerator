@@ -40,21 +40,60 @@ output format), only this module needs to be updated. The rest of the
 application works with normalized case numbers exclusively.
 """
 
+import re
 from typing import Optional
 
-# The character sequence the Tera scanner places before every case number.
-# Defined as a constant so it is easy to find and update if the scanner
-# firmware or model ever changes.
+# The character sequence the Tera scanner places before and after every case
+# number. Defined as constants so they are easy to find and update if the
+# scanner firmware or model ever changes.
 SCANNER_PREFIX = "{[C]"
+SCANNER_SUFFIX = "}"
+
+# Valid raw digit length bounds (before stripping leading zeros).
+# Oasis displays short case numbers zero-padded to 4 digits (e.g. C0020),
+# current production case numbers are up to 7-8 digits, and payloads up to
+# 12 digits are permitted.
+MIN_CASE_DIGITS = 4
+MAX_CASE_DIGITS = 12
+
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_YELLOW = "\033[1;33m"
+_RESET = "\033[0m"
+
+
+class InvalidBarcodeError(ValueError):
+    """Raised when a scanned or manually entered barcode fails validation."""
+
+
+def format_invalid_barcode_banner(reason: str) -> list[str]:
+    """
+    Return the lines to print when scanned or manually entered input is invalid.
+
+    Uses bold yellow ANSI styling so volunteers can distinguish an input error
+    from red admin-flagged alerts and green consecutive-duplicate messages.
+
+    Args:
+        reason: A short description of why the input was rejected.
+
+    Returns:
+        A list of strings to print, one per line.
+    """
+    return [
+        "",
+        f"{_YELLOW}  Invalid barcode or case number: {reason}  {_RESET}",
+        f"{_YELLOW}  Entry was not saved. Please re-scan or re-enter the case number.  {_RESET}",
+        "",
+    ]
 
 
 def parse_barcode(raw_input: str) -> Optional[str]:
     """
-    Parse a raw line of input into a normalized case number.
+    Parse and validate a raw line of input into a normalized case number.
 
     This is the main public function of this module. It detects whether
     the input came from the scanner or was typed manually, delegates to
-    the appropriate internal parser, and returns a consistent result.
+    the appropriate internal parser, validates the format and digit length,
+    and returns a consistent result.
 
     Args:
         raw_input: The raw string as received from stdin, including any
@@ -64,6 +103,11 @@ def parse_barcode(raw_input: str) -> Optional[str]:
         A normalized case number string such as "C1052089", or None if
         the input is blank. Blank input is the signal the volunteer uses
         to exit the program (pressing Enter on an empty prompt).
+
+    Raises:
+        InvalidBarcodeError: If the non-blank input is malformed (non-numeric
+            characters, missing closing scanner brace, digit count outside
+            MIN_CASE_DIGITS..MAX_CASE_DIGITS, or all zeros).
 
     Examples:
         >>> parse_barcode("{[C]01052089}")
@@ -92,42 +136,75 @@ def parse_barcode(raw_input: str) -> Optional[str]:
         return _parse_manual_input(stripped)
 
 
-def _parse_scanner_input(raw: str) -> str:
+def _validate_and_normalize_digits(raw_digits: str, *, is_scanner: bool) -> str:
     """
-    Parse scanner-format input into a normalized case number.
+    Validate raw case-number digits and return the normalized C-prefixed value.
 
-    Scanner format: {[C]01052089} → C1052089
-
-    The approach:
-      1. Strip the 4-character prefix {[C]
-      2. Strip the trailing }
-      3. Strip leading zeros
-      4. Prepend C
-
-    Args:
-        raw: A stripped string that begins with the SCANNER_PREFIX.
-
-    Returns:
-        Normalized case number, e.g. "C1052089".
+    Validation runs on the raw digit string before stripping leading zeros so
+    zero-padded short Oasis case numbers (such as C0020 -> 0020) pass the
+    minimum length check while genuinely truncated inputs (such as 123) fail.
     """
-    # Remove the prefix {[C] from the front and } from the back.
-    inner = raw[len(SCANNER_PREFIX):].rstrip("}")
+    if not raw_digits:
+        if is_scanner:
+            raise InvalidBarcodeError("scanned barcode has no case number digits.")
+        raise InvalidBarcodeError("case number has no digits.")
 
-    # Strip leading zeros. The guard against an empty result (e.g. if the
-    # scanner somehow sent "{[C]}") keeps us from returning just "C".
-    digits = inner.lstrip("0") or "0"
+    if not _ASCII_DIGITS_RE.fullmatch(raw_digits):
+        if is_scanner:
+            raise InvalidBarcodeError(
+                f"scanned value must contain only digits after '{SCANNER_PREFIX}'."
+            )
+        raise InvalidBarcodeError(
+            "must contain only digits (with an optional single leading 'C')."
+        )
+
+    if not (MIN_CASE_DIGITS <= len(raw_digits) <= MAX_CASE_DIGITS):
+        raise InvalidBarcodeError(
+            f"expected {MIN_CASE_DIGITS} to {MAX_CASE_DIGITS} digits, got {len(raw_digits)}."
+        )
+
+    digits = raw_digits.lstrip("0")
+    if not digits:
+        raise InvalidBarcodeError("case number cannot be zero.")
 
     return f"C{digits}"
 
 
+def _parse_scanner_input(raw: str) -> str:
+    """
+    Parse and validate scanner-format input into a normalized case number.
+
+    Scanner format: {[C]01052089} -> C1052089
+
+    The approach:
+      1. Require the trailing }
+      2. Extract the payload between {[C] and the single trailing }
+      3. Validate ASCII digits only, length bounds, and non-zero value
+      4. Strip leading zeros and prepend C
+
+    Args:
+        raw: A stripped string that begins with SCANNER_PREFIX.
+
+    Returns:
+        Normalized case number, e.g. "C1052089".
+    """
+    if not raw.endswith(SCANNER_SUFFIX):
+        raise InvalidBarcodeError(
+            f"incomplete scanner input (missing closing '{SCANNER_SUFFIX}')."
+        )
+
+    inner = raw[len(SCANNER_PREFIX):-len(SCANNER_SUFFIX)]
+    return _validate_and_normalize_digits(inner, is_scanner=True)
+
+
 def _parse_manual_input(raw: str) -> str:
     """
-    Parse manually typed input into a normalized case number.
+    Parse and validate manually typed input into a normalized case number.
 
-    Manual format: 1052089 → C1052089
+    Manual format: 1052089 -> C1052089
 
     Volunteers are instructed to type the case number WITHOUT the C prefix,
-    but some may include it anyway. Both are handled here.
+    but some may include a single leading C or c anyway. Both are handled here.
 
     Args:
         raw: A stripped string that does not begin with SCANNER_PREFIX.
@@ -135,10 +212,6 @@ def _parse_manual_input(raw: str) -> str:
     Returns:
         Normalized case number, e.g. "C1052089".
     """
-    # Strip a leading C or c in case the volunteer typed it.
-    number = raw.lstrip("Cc")
-
-    # Strip leading zeros, consistent with the scanner path.
-    digits = number.lstrip("0") or "0"
-
-    return f"C{digits}"
+    # Strip at most one leading C or c in case the volunteer typed it.
+    number = raw[1:] if raw[0] in ("C", "c") else raw
+    return _validate_and_normalize_digits(number, is_scanner=False)

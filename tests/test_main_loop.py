@@ -527,3 +527,107 @@ class TestAlreadyServedScan:
             flagged_set=set(),
         )
         assert not any("proceed to next customer" in line for line in printed)
+
+
+# ---------------------------------------------------------------------------
+# Invalid / malformed barcode or manual entry handling (Issue #34)
+# ---------------------------------------------------------------------------
+
+class TestInvalidInput:
+    def test_invalid_manual_inputs_not_written_to_csv(self):
+        """Short, non-numeric, and zero manual entries are rejected and never written."""
+        mock_append, _, _, _ = _run_main(
+            inputs=["123", "abc", "C1052O89", "CC1052089", "0000", "1234567890123", ""],
+            flagged_set=set(),
+        )
+        mock_append.assert_not_called()
+
+    def test_invalid_scanner_misreads_not_written_to_csv(self):
+        """Scanner misreads with punctuation or missing closing brace are not written."""
+        mock_append, _, _, _ = _run_main(
+            inputs=["{[C]0105,.2089}", "{[C]01052089", "{[C]}", "{[C]123}", ""],
+            flagged_set=set(),
+        )
+        mock_append.assert_not_called()
+
+    def test_invalid_input_not_written_to_flagged_log(self):
+        """Malformed input is rejected before flagged-barcode logging."""
+        _, mock_flagged_append, _, _ = _run_main(
+            inputs=["123", "{[C]0105,.2089}", ""],
+            flagged_set={"C123", "C105,.2089"},
+        )
+        mock_flagged_append.assert_not_called()
+
+    def test_invalid_input_prints_clear_message(self):
+        """Malformed input displays a clear message stating the entry was not saved."""
+        _, _, _, printed = _run_main(
+            inputs=["123", ""],
+            flagged_set=set(),
+        )
+        combined = "\n".join(printed)
+        assert "Invalid barcode or case number" in combined
+        assert "not saved" in combined
+
+    def test_invalid_input_does_not_increment_record_counter(self):
+        """Invalid entries do not advance the Record N prompt counter."""
+        prompt_calls = []
+        raw_inputs = ["123", "{[C]0105,.2089}", "{[C]01052089}", ""]
+
+        def capture_input(prompt=""):
+            prompt_calls.append(prompt)
+            return raw_inputs[len(prompt_calls) - 1]
+
+        def fake_isfile(path):
+            return str(path).endswith("InvNmbrs.csv")
+
+        with (
+            patch("FoodPantryListGenerator.acquire_lock", return_value=True),
+            patch("FoodPantryListGenerator.release_lock"),
+            patch("FoodPantryListGenerator.ensure_flagged_message_exists"),
+            patch("builtins.input", side_effect=capture_input),
+            patch("FoodPantryListGenerator.count_existing_records", return_value=0),
+            patch("FoodPantryListGenerator.read_last_case_number", return_value=None),
+            patch("FoodPantryListGenerator.read_existing_case_numbers", return_value=set()),
+            patch("FoodPantryListGenerator.append_record"),
+            patch("FoodPantryListGenerator.append_flagged_record"),
+            patch("FoodPantryListGenerator.validate_and_clean_invnmbrs"),
+            patch("FoodPantryListGenerator.read_invalid_numbers", return_value=set()),
+            patch("os.path.isfile", side_effect=fake_isfile),
+            patch("os.path.getmtime", return_value=1000.0),
+            patch("builtins.print"),
+        ):
+            app.main()
+
+        assert "Record 1" in prompt_calls[0]
+        assert "Record 1" in prompt_calls[1]
+        assert "Record 1" in prompt_calls[2]
+        assert "Record 2" in prompt_calls[3]
+
+    def test_scanning_continues_after_invalid_input(self):
+        """After an invalid entry is rejected, subsequent valid scans are recorded."""
+        mock_append, _, _, _ = _run_main(
+            inputs=["123", "{[C]0105,.2089}", "1052089", ""],
+            flagged_set=set(),
+        )
+        mock_append.assert_called_once()
+        _, case_number, _ = mock_append.call_args[0]
+        assert case_number == "C1052089"
+
+    def test_invalid_input_does_not_reset_consecutive_duplicate_tracking(self):
+        """A mistyped entry between two scans of the same card still catches the duplicate."""
+        mock_append, _, _, printed = _run_main(
+            inputs=["{[C]01052089}", "abc", "{[C]01052089}", ""],
+            flagged_set=set(),
+        )
+        mock_append.assert_called_once()
+        assert any("proceed to next customer" in line for line in printed)
+
+    def test_valid_four_digit_oasis_case_number_is_written(self):
+        """Real 4-digit Oasis case numbers such as C0020 are accepted and normalized."""
+        mock_append, _, _, _ = _run_main(
+            inputs=["C0020", ""],
+            flagged_set=set(),
+        )
+        mock_append.assert_called_once()
+        _, case_number, _ = mock_append.call_args[0]
+        assert case_number == "C20"
