@@ -45,7 +45,11 @@ from food_pantry.invalid_numbers import (
     read_invalid_numbers,
     validate_and_clean_invnmbrs,
 )
-from food_pantry.scanner import parse_barcode
+from food_pantry.scanner import (
+    InvalidBarcodeError,
+    format_invalid_barcode_banner,
+    parse_barcode,
+)
 
 
 def main() -> None:
@@ -104,7 +108,12 @@ def _run_session() -> None:
     while True:
         raw = input(f"Record {record_count + 1} — Please scan a barcode: ")
 
-        case_number = parse_barcode(raw)
+        try:
+            case_number = parse_barcode(raw)
+        except InvalidBarcodeError as exc:
+            for line in format_invalid_barcode_banner(str(exc)):
+                print(line)
+            continue
 
         if case_number is None:
             # Blank input — volunteer pressed Enter to exit.
